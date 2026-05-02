@@ -1,0 +1,495 @@
+{
+  "name": "The Daily Tech",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "0c15976e-8a1b-4ea3-a794-df7218d92ea9",
+      "name": "Test manual",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -1024,
+        112
+      ],
+      "notesInFlow": true,
+      "notes": "Paso 1 manual. Ejecuta el flujo a mano para pruebas antes de activar la programación diaria."
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 9
+            }
+          ]
+        }
+      },
+      "id": "72e4bdfc-1f0e-4015-bd80-1bf9d4487d06",
+      "name": "Cada día 9 AM",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -1024,
+        336
+      ],
+      "notesInFlow": true,
+      "notes": "Paso 1 automático. Lanza The Daily Tech cada día a las 09:00 según la zona horaria configurada en n8n."
+    },
+    {
+      "parameters": {
+        "jsCode": "const LIMIT_PER_SOURCE = 5;\nconst USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) TheDailyTech/2.0';\n\nconst feeds = [\n  { name: 'El Chapuzas Informático', url: 'https://elchapuzasinformatico.com/feed/' },\n  { name: 'Xataka', url: 'https://feeds.weblogssl.com/xataka2' },\n  { name: '3DJuegos', url: 'https://www.3djuegos.com/index.xml' },\n  { name: 'ElOtroLado', url: 'https://www.elotrolado.net/feed' },\n];\n\nconst articles = [];\nconst errors = [];\n\nfunction removeEmoji(value = '') {\n  return String(value).replace(/[\\u{1F300}-\\u{1FAFF}\\u{2600}-\\u{27BF}\\u{FE0F}\\u{200D}]/gu, '').trim();\n}\n\nfunction decodeEntities(value = '') {\n  const named = { amp: '&', lt: '<', gt: '>', quot: '\"', apos: \"'\", nbsp: ' ' };\n  return String(value)\n    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCharCode(parseInt(n, 16)))\n    .replace(/&#(\\d+);/g, (_, n) => String.fromCharCode(parseInt(n, 10)))\n    .replace(/&([a-z]+);/gi, (match, name) => named[name] ?? match);\n}\n\nfunction cleanText(value = '', maxLength = 300) {\n  return removeEmoji(decodeEntities(value).replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ')).slice(0, maxLength).trim();\n}\n\nfunction readTag(block, tag) {\n  const safeTag = tag.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');\n  const match = block.match(new RegExp(`<${safeTag}[^>]*>([\\\\s\\\\S]*?)<\\\\/${safeTag}>`, 'i'));\n  if (!match) return '';\n  return match[1].replace(/^\\s*<!\\[CDATA\\[/, '').replace(/\\]\\]>\\s*$/, '').trim();\n}\n\nfunction parseFeed(xml, source) {\n  const itemBlocks = [...String(xml).matchAll(/<item\\b[^>]*>([\\s\\S]*?)<\\/item>/gi)].map(match => match[1]);\n  const entryBlocks = [...String(xml).matchAll(/<entry\\b[^>]*>([\\s\\S]*?)<\\/entry>/gi)].map(match => match[1]);\n  const blocks = itemBlocks.length ? itemBlocks : entryBlocks;\n\n  return blocks.slice(0, LIMIT_PER_SOURCE).map(block => {\n    const atomLink = block.match(/<link[^>]+href=[\"']([^\"']+)[\"']/i)?.[1] || '';\n    return {\n      source,\n      title: cleanText(readTag(block, 'title'), 220),\n      link: cleanText(readTag(block, 'link') || atomLink, 500),\n      description: cleanText(readTag(block, 'description') || readTag(block, 'content:encoded') || readTag(block, 'summary')),\n    };\n  }).filter(item => item.title && item.link);\n}\n\nasync function request(options) {\n  return await this.helpers.httpRequest({\n    timeout: 15000,\n    headers: { 'User-Agent': USER_AGENT, Accept: 'application/rss+xml, application/xml, application/json, text/xml, */*' },\n    ...options,\n  });\n}\n\nfor (const feed of feeds) {\n  try {\n    const response = await request.call(this, { method: 'GET', url: feed.url });\n    const parsed = parseFeed(typeof response === 'string' ? response : JSON.stringify(response), feed.name);\n    if (!parsed.length) throw new Error('feed sin artículos válidos');\n    articles.push(...parsed);\n  } catch (error) {\n    errors.push(`${feed.name}: ${error.message}`);\n  }\n}\n\ntry {\n  const response = await request.call(this, {\n    method: 'GET',\n    url: 'https://www.reddit.com/r/technology/hot.json?limit=5',\n    headers: { 'User-Agent': 'TheDailyTech/2.0 educational project' },\n  });\n  const data = typeof response === 'string' ? JSON.parse(response) : response;\n  for (const post of data?.data?.children?.slice(0, LIMIT_PER_SOURCE) ?? []) {\n    const p = post.data;\n    articles.push({\n      source: 'Reddit r/technology',\n      title: cleanText(p.title || 'Sin título', 220),\n      link: `https://reddit.com${p.permalink}`,\n      description: cleanText(p.selftext || p.title || ''),\n    });\n  }\n} catch (error) {\n  errors.push(`Reddit: ${error.message}`);\n}\n\ntry {\n  const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);\n  const response = await request.call(this, {\n    method: 'GET',\n    url: `https://api.github.com/search/repositories?q=created:>${yesterday}&sort=stars&order=desc&per_page=5`,\n    headers: { 'User-Agent': 'TheDailyTech/2.0', Accept: 'application/vnd.github.v3+json' },\n  });\n  const data = typeof response === 'string' ? JSON.parse(response) : response;\n  for (const repo of data?.items?.slice(0, LIMIT_PER_SOURCE) ?? []) {\n    articles.push({\n      source: 'GitHub Trending',\n      title: cleanText(`${repo.full_name} (${repo.stargazers_count || 0} stars)`, 220),\n      link: repo.html_url || '',\n      description: cleanText(repo.description || 'Sin descripción'),\n    });\n  }\n} catch (error) {\n  errors.push(`GitHub: ${error.message}`);\n}\n\nfunction weatherText(item) {\n  return cleanText(item?.lang_es?.[0]?.value || item?.weatherDesc?.[0]?.value || 'Sin descripción', 160);\n}\n\nfunction maxHourly(today, key) {\n  const values = (today?.hourly ?? []).map(hour => Number(hour?.[key] ?? 0)).filter(Number.isFinite);\n  return values.length ? String(Math.max(...values)) : '';\n}\n\nfunction hourLabel(value) {\n  const padded = String(value ?? '').padStart(4, '0');\n  return `${padded.slice(0, 2)}:${padded.slice(2, 4)}`;\n}\n\nlet weather = null;\ntry {\n  const response = await request.call(this, {\n    method: 'GET',\n    url: 'https://wttr.in/Cartagena,Spain?format=j1&lang=es',\n  });\n  const data = typeof response === 'string' ? JSON.parse(response) : response;\n  const current = data?.current_condition?.[0];\n  const today = data?.weather?.[0];\n  const astronomy = today?.astronomy?.[0] ?? {};\n  const area = data?.nearest_area?.[0];\n  const location = [area?.areaName?.[0]?.value || 'Cartagena', area?.region?.[0]?.value || 'Murcia', area?.country?.[0]?.value || 'Spain'].filter(Boolean).join(', ');\n\n  if (current) {\n    weather = {\n      ubicacion: location,\n      observacion: current.localObsDateTime || current.observation_time || '',\n      condicion: weatherText(current),\n      temperatura_C: current.temp_C ?? '',\n      sensacion_C: current.FeelsLikeC ?? '',\n      maxima_C: today?.maxtempC ?? '',\n      minima_C: today?.mintempC ?? '',\n      media_C: today?.avgtempC ?? '',\n      horas_sol: today?.sunHour ?? '',\n      nieve_total_cm: today?.totalSnow_cm ?? '',\n      indice_uv_dia: today?.uvIndex ?? '',\n      humedad_pct: current.humidity ?? '',\n      viento_kmh: current.windspeedKmph ?? '',\n      direccion_viento: current.winddir16Point ?? '',\n      grados_viento: current.winddirDegree ?? '',\n      presion_mb: current.pressure ?? '',\n      precipitacion_mm: current.precipMM ?? '',\n      visibilidad_km: current.visibility ?? '',\n      indice_uv: current.uvIndex ?? '',\n      nubosidad_pct: current.cloudcover ?? '',\n      prob_lluvia_pct: maxHourly(today, 'chanceofrain'),\n      prob_nieve_pct: maxHourly(today, 'chanceofsnow'),\n      prob_tormenta_pct: maxHourly(today, 'chanceofthunder'),\n      prob_niebla_pct: maxHourly(today, 'chanceoffog'),\n      prob_helada_pct: maxHourly(today, 'chanceoffrost'),\n      prob_viento_pct: maxHourly(today, 'chanceofwindy'),\n      prob_cielo_cubierto_pct: maxHourly(today, 'chanceofovercast'),\n      prob_sol_pct: maxHourly(today, 'chanceofsunshine'),\n      amanecer: astronomy.sunrise || '',\n      atardecer: astronomy.sunset || '',\n      salida_luna: astronomy.moonrise || '',\n      puesta_luna: astronomy.moonset || '',\n      fase_lunar: astronomy.moon_phase || '',\n      iluminacion_lunar_pct: astronomy.moon_illumination || '',\n      por_horas: (today?.hourly ?? []).map(hour => ({\n        hora: hourLabel(hour.time),\n        condicion: weatherText(hour),\n        temperatura_C: hour.tempC ?? '',\n        sensacion_C: hour.FeelsLikeC ?? '',\n        indice_calor_C: hour.HeatIndexC ?? '',\n        enfriamiento_viento_C: hour.WindChillC ?? '',\n        punto_rocio_C: hour.DewPointC ?? '',\n        humedad_pct: hour.humidity ?? '',\n        viento_kmh: hour.windspeedKmph ?? '',\n        rafaga_kmh: hour.WindGustKmph ?? '',\n        direccion_viento: hour.winddir16Point ?? '',\n        grados_viento: hour.winddirDegree ?? '',\n        presion_mb: hour.pressure ?? '',\n        precipitacion_mm: hour.precipMM ?? '',\n        visibilidad_km: hour.visibility ?? '',\n        indice_uv: hour.uvIndex ?? '',\n        nubosidad_pct: hour.cloudcover ?? '',\n        prob_lluvia_pct: hour.chanceofrain ?? '',\n        prob_nieve_pct: hour.chanceofsnow ?? '',\n        prob_tormenta_pct: hour.chanceofthunder ?? '',\n        prob_niebla_pct: hour.chanceoffog ?? '',\n        prob_helada_pct: hour.chanceoffrost ?? '',\n        prob_viento_pct: hour.chanceofwindy ?? '',\n        prob_cielo_cubierto_pct: hour.chanceofovercast ?? '',\n        prob_sol_pct: hour.chanceofsunshine ?? '',\n      })),\n    };\n\n    articles.push({\n      source: 'Tiempo en Cartagena',\n      title: `${weather.condicion} - ${weather.temperatura_C}°C (sensación: ${weather.sensacion_C}°C)`,\n      link: 'https://wttr.in/Cartagena,Spain',\n      description: `Máx: ${weather.maxima_C}°C, mín: ${weather.minima_C}°C. Humedad: ${weather.humedad_pct}%. Viento: ${weather.viento_kmh} km/h ${weather.direccion_viento}. Lluvia: ${weather.prob_lluvia_pct}%. UV: ${weather.indice_uv}.`,\n    });\n  }\n} catch (error) {\n  errors.push(`Tiempo: ${error.message}`);\n}\n\nif (!articles.length) {\n  throw new Error(`No se obtuvieron artículos ni datos útiles. Errores: ${errors.join('; ')}`);\n}\n\nreturn [{\n  json: {\n    articles,\n    weather,\n    errors,\n    totalArticles: articles.length,\n    fetchDate: new Date().toISOString(),\n  },\n}];"
+      },
+      "id": "ded9ef3c-4428-4672-8a37-ee9d6aa419f1",
+      "name": "Recopilar fuentes",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -752,
+        224
+      ],
+      "notesInFlow": true,
+      "notes": "Paso 2. Consulta rss de tecnología y videojuegos, Reddit, GitHub Trending y el tiempo de Cartagena. Registra incidencias sin detener el flujo salvo que no llegue ningún dato útil."
+    },
+    {
+      "parameters": {
+        "jsCode": "const input = $input.first().json;\nconst articles = input.articles ?? [];\nconst weather = input.weather ?? null;\nconst fetchErrors = input.errors ?? [];\nconst newsArticles = articles.filter(article => article.source !== 'Tiempo en Cartagena');\n\nif (!newsArticles.length) {\n  throw new Error('No hay noticias para resumir; solo se recibieron datos auxiliares.');\n}\n\nfunction line(value) {\n  return String(value ?? '').trim();\n}\n\nfunction buildArticleList(items) {\n  return items.map((article, index) => [\n    `${index + 1}. [${line(article.source)}] ${line(article.title)}`,\n    `   Enlace: ${line(article.link)}`,\n    `   Descripción: ${line(article.description)}`,\n  ].join('\\n')).join('\\n\\n');\n}\n\nfunction buildWeatherBlock(data) {\n  if (!data) return 'Sin datos meteorológicos disponibles.';\n  const hourly = (data.por_horas ?? []).map(hour => [\n    `- ${hour.hora}: ${hour.condicion}`,\n    `temperatura ${hour.temperatura_C}°C`,\n    `sensación ${hour.sensacion_C}°C`,\n    `índice de calor ${hour.indice_calor_C}°C`,\n    `enfriamiento por viento ${hour.enfriamiento_viento_C}°C`,\n    `punto de rocío ${hour.punto_rocio_C}°C`,\n    `humedad ${hour.humedad_pct}%`,\n    `viento ${hour.viento_kmh} km/h`,\n    `ráfaga ${hour.rafaga_kmh} km/h`,\n    `dirección ${hour.direccion_viento} (${hour.grados_viento} grados)`,\n    `presión ${hour.presion_mb} mb`,\n    `precipitación ${hour.precipitacion_mm} mm`,\n    `visibilidad ${hour.visibilidad_km} km`,\n    `UV ${hour.indice_uv}`,\n    `nubosidad ${hour.nubosidad_pct}%`,\n    `lluvia ${hour.prob_lluvia_pct}%`,\n    `nieve ${hour.prob_nieve_pct}%`,\n    `tormenta ${hour.prob_tormenta_pct}%`,\n    `niebla ${hour.prob_niebla_pct}%`,\n    `helada ${hour.prob_helada_pct}%`,\n    `viento fuerte ${hour.prob_viento_pct}%`,\n    `cielo cubierto ${hour.prob_cielo_cubierto_pct}%`,\n    `sol ${hour.prob_sol_pct}%`,\n  ].join(', ')).join('\\n');\n\n  return [\n    `Ubicación: ${data.ubicacion}`,\n    `Observación: ${data.observacion}`,\n    `Condición: ${data.condicion}`,\n    `Temperatura: ${data.temperatura_C}°C; sensación: ${data.sensacion_C}°C; máxima: ${data.maxima_C}°C; mínima: ${data.minima_C}°C; media: ${data.media_C}°C`,\n    `Humedad: ${data.humedad_pct}%; viento: ${data.viento_kmh} km/h ${data.direccion_viento} (${data.grados_viento} grados)`,\n    `Presión: ${data.presion_mb} mb; precipitación: ${data.precipitacion_mm} mm; visibilidad: ${data.visibilidad_km} km; UV actual: ${data.indice_uv}; UV día: ${data.indice_uv_dia}; nubosidad: ${data.nubosidad_pct}%`,\n    `Probabilidades: lluvia ${data.prob_lluvia_pct}%, nieve ${data.prob_nieve_pct}%, tormenta ${data.prob_tormenta_pct}%, niebla ${data.prob_niebla_pct}%, helada ${data.prob_helada_pct}%, viento ${data.prob_viento_pct}%, cielo cubierto ${data.prob_cielo_cubierto_pct}%, sol ${data.prob_sol_pct}%`,\n    `Sol y luna: amanecer ${data.amanecer}; atardecer ${data.atardecer}; salida de luna ${data.salida_luna}; puesta de luna ${data.puesta_luna}; fase lunar ${data.fase_lunar}; iluminación lunar ${data.iluminacion_lunar_pct}%`,\n    `Otros datos: horas de sol ${data.horas_sol}; nieve total ${data.nieve_total_cm} cm`,\n    `Detalle por horas:\\n${hourly || 'Sin detalle por horas.'}`,\n    `JSON meteorológico completo para copiar en tiempo.detalles:\\n${JSON.stringify(data, null, 2)}`,\n  ].join('\\n');\n}\n\nconst editorialRules = [\n  'Eres editor senior de un boletín diario de tecnología llamado The Daily Tech.',\n  'Escribe en español correcto, con tildes, signos de apertura, buena puntuación y estilo claro.',\n  'No uses emojis, markdown, HTML ni texto fuera del JSON.',\n  'No inventes datos: resume solo lo que aparece en titulares, descripciones y enlaces.',\n  'Conserva todas las noticias recibidas y sus enlaces originales.',\n  'Cada resumen debe tener 2 frases breves, útiles y naturales.',\n  'Si una noticia está en inglés, resume su contenido en español.',\n  'Clasifica cada noticia en una de estas categorías exactas: IA, Seguridad, Hardware, Juegos, Software, Startups, Ciencia, Tiempo, Otros.',\n  'El resumen general debe sonar como la apertura de un daily profesional, en 2 o 3 frases.',\n  'El campo tiempo.detalles debe copiar el JSON meteorológico completo recibido, sin borrar campos ni dejar por_horas vacío.',\n  'En tiempo.detalles.por_horas incluye todas las horas recibidas y todos sus campos. Si un valor es 0, escribe 0; si viene vacío, conserva una cadena vacía.',\n].join('\\n');\n\nconst prompt = `${editorialRules}\\n\\nARTÍCULOS DE HOY:\\n${buildArticleList(newsArticles)}\\n\\nTIEMPO HOY EN CARTAGENA:\\n${buildWeatherBlock(weather)}\\n\\nINCIDENCIAS DE RECOGIDA:\\n${fetchErrors.length ? fetchErrors.join('\\n') : 'Sin incidencias.'}\\n\\nDevuelve solo JSON válido con esta estructura exacta:\\n{\n  \"resumen_general\": \"Un párrafo de 2-3 frases con las tendencias del día.\",\n  \"noticias\": [\n    {\n      \"titulo\": \"Título original del artículo\",\n      \"fuente\": \"Nombre de la fuente\",\n      \"categoria\": \"IA|Seguridad|Hardware|Juegos|Software|Startups|Ciencia|Tiempo|Otros\",\n      \"resumen\": \"Resumen en español de 2 frases breves.\",\n      \"enlace\": \"URL original\"\n    }\n  ],\n  \"tiempo\": {\n    \"resumen\": \"Resumen meteorológico amigable para Cartagena en 2 frases.\",\n    \"detalles\": {\n      \"ubicacion\": \"\",\n      \"observacion\": \"\",\n      \"condicion\": \"\",\n      \"temperatura_C\": \"\",\n      \"sensacion_C\": \"\",\n      \"maxima_C\": \"\",\n      \"minima_C\": \"\",\n      \"media_C\": \"\",\n      \"horas_sol\": \"\",\n      \"nieve_total_cm\": \"\",\n      \"indice_uv_dia\": \"\",\n      \"humedad_pct\": \"\",\n      \"viento_kmh\": \"\",\n      \"direccion_viento\": \"\",\n      \"grados_viento\": \"\",\n      \"presion_mb\": \"\",\n      \"precipitacion_mm\": \"\",\n      \"visibilidad_km\": \"\",\n      \"indice_uv\": \"\",\n      \"nubosidad_pct\": \"\",\n      \"prob_lluvia_pct\": \"\",\n      \"prob_nieve_pct\": \"\",\n      \"prob_tormenta_pct\": \"\",\n      \"prob_niebla_pct\": \"\",\n      \"prob_helada_pct\": \"\",\n      \"prob_viento_pct\": \"\",\n      \"prob_cielo_cubierto_pct\": \"\",\n      \"prob_sol_pct\": \"\",\n      \"amanecer\": \"\",\n      \"atardecer\": \"\",\n      \"salida_luna\": \"\",\n      \"puesta_luna\": \"\",\n      \"fase_lunar\": \"\",\n      \"iluminacion_lunar_pct\": \"\",\n      \"por_horas\": [\n        {\n          \"hora\": \"\",\n          \"condicion\": \"\",\n          \"temperatura_C\": \"\",\n          \"sensacion_C\": \"\",\n          \"indice_calor_C\": \"\",\n          \"enfriamiento_viento_C\": \"\",\n          \"punto_rocio_C\": \"\",\n          \"humedad_pct\": \"\",\n          \"viento_kmh\": \"\",\n          \"rafaga_kmh\": \"\",\n          \"direccion_viento\": \"\",\n          \"grados_viento\": \"\",\n          \"presion_mb\": \"\",\n          \"precipitacion_mm\": \"\",\n          \"visibilidad_km\": \"\",\n          \"indice_uv\": \"\",\n          \"nubosidad_pct\": \"\",\n          \"prob_lluvia_pct\": \"\",\n          \"prob_nieve_pct\": \"\",\n          \"prob_tormenta_pct\": \"\",\n          \"prob_niebla_pct\": \"\",\n          \"prob_helada_pct\": \"\",\n          \"prob_viento_pct\": \"\",\n          \"prob_cielo_cubierto_pct\": \"\",\n          \"prob_sol_pct\": \"\"\n        }\n      ]\n    }\n  }\n}`;\n\nreturn [{\n  json: {\n    prompt,\n    rawArticles: newsArticles,\n    rawWeather: weather,\n    rawErrors: fetchErrors,\n  },\n}];"
+      },
+      "id": "b022c043-9d40-437f-b65c-62d74b7f429e",
+      "name": "Validar y preparar prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -512,
+        224
+      ],
+      "notesInFlow": true,
+      "notes": "Paso 3. Filtra el artículo meteorológico, valida que haya noticias reales y prepara un prompt estricto para que Gemini devuelva json limpio, sin emojis y con buena ortografía."
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $json.prompt }}"
+      },
+      "id": "870db8ee-3239-4462-b441-fd2c64434eeb",
+      "name": "Gemini resumir",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.4,
+      "position": [
+        -304,
+        224
+      ],
+      "notesInFlow": true,
+      "notes": "Paso 4. Resume, clasifica y ordena la información en el json editorial que usan las salidas finales."
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-3-flash-preview",
+        "options": {
+          "temperature": 0.4,
+          "topP": 0.9
+        }
+      },
+      "id": "6943f96d-491a-40b8-8af2-84a958368be1",
+      "name": "Modelo Gemini",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [
+        -304,
+        432
+      ],
+      "notesInFlow": true,
+      "credentials": {
+        "googlePalmApi": {
+          "id": "4h5daGlIdRQPOzXU",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      },
+      "notes": "Paso 4 modelo. Configura el modelo de lenguaje que genera el resumen editorial."
+    },
+    {
+      "parameters": {
+        "jsCode": "const input = $input.first().json;\nconst llmText = input.text || input.response || input.output || '';\n\nfunction removeEmoji(value = '') {\n  return String(value).replace(/[\\u{1F300}-\\u{1FAFF}\\u{2600}-\\u{27BF}\\u{FE0F}\\u{200D}]/gu, '').trim();\n}\n\nfunction escapeHtml(value = '') {\n  return removeEmoji(value).replace(/[&<>\"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;' }[char]));\n}\n\nfunction escapeAttr(value = '') {\n  return escapeHtml(value).replace(/`/g, '&#96;');\n}\n\nfunction parseAiJson(text) {\n  const clean = String(text).trim().replace(/^```(?:json)?\\s*/i, '').replace(/```$/i, '').trim();\n  try {\n    return JSON.parse(clean);\n  } catch (error) {\n    const match = clean.match(/\\{[\\s\\S]*\\}/);\n    if (!match) throw error;\n    return JSON.parse(match[0]);\n  }\n}\n\nlet parsed;\ntry {\n  parsed = parseAiJson(llmText);\n} catch (error) {\n  parsed = {\n    resumen_general: 'No se pudo procesar correctamente la respuesta de la IA. Revisa la ejecución para validar el JSON devuelto.',\n    noticias: [],\n    tiempo: { resumen: '' },\n  };\n}\n\nconst resumen = escapeHtml(parsed.resumen_general || 'Sin resumen disponible.');\nconst noticias = Array.isArray(parsed.noticias) ? parsed.noticias : [];\nconst tiempo = parsed.tiempo ?? {};\nconst detallesTiempo = tiempo.detalles ?? {};\nconst fechaHoy = new Date().toLocaleDateString('es-ES', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });\n\nconst categoryColors = {\n  IA: '#A78BFA',\n  Seguridad: '#FB7185',\n  Hardware: '#FBBF24',\n  Juegos: '#34D399',\n  Software: '#60A5FA',\n  Startups: '#F472B6',\n  Ciencia: '#22D3EE',\n  Tiempo: '#38BDF8',\n  Otros: '#A3A3A3',\n};\n\nconst categoryOrder = ['IA', 'Seguridad', 'Hardware', 'Juegos', 'Software', 'Startups', 'Ciencia', 'Tiempo', 'Otros'];\nconst grouped = noticias.reduce((acc, item) => {\n  const category = categoryColors[item.categoria] ? item.categoria : 'Otros';\n  acc[category] = acc[category] || [];\n  acc[category].push(item);\n  return acc;\n}, {});\n\nfunction newsCard(item) {\n  const category = categoryColors[item.categoria] ? item.categoria : 'Otros';\n  const color = categoryColors[category];\n  const title = escapeHtml(item.titulo || 'Sin título');\n  const source = escapeHtml(item.fuente || 'Fuente no indicada');\n  const summary = escapeHtml(item.resumen || 'Sin resumen disponible.');\n  const link = escapeAttr(item.enlace || '');\n  const titleHtml = link\n    ? `<a href=\"${link}\" style=\"color:#F8FAFC;text-decoration:none;\">${title}</a>`\n    : title;\n\n  return `<tr><td style=\"padding:0 24px 12px 24px;\">\n    <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"background:#050505;border:1px solid #1F2937;border-left:5px solid ${color};border-radius:8px;\">\n      <tr><td style=\"padding:18px 20px 16px 20px;\">\n        <div style=\"font-size:12px;line-height:16px;font-weight:700;letter-spacing:0;text-transform:uppercase;color:${color};\">${escapeHtml(category)} · ${source}</div>\n        <h3 style=\"margin:8px 0 8px 0;color:#F8FAFC;font-size:20px;line-height:26px;font-weight:800;\">${titleHtml}</h3>\n        <p style=\"margin:0;color:#CBD5E1;font-size:15px;line-height:23px;\">${summary}</p>\n      </td></tr>\n    </table>\n  </td></tr>`;\n}\n\nfunction newsSections() {\n  if (!noticias.length) {\n    return `<tr><td style=\"padding:0 24px 12px 24px;color:#CBD5E1;font-size:15px;line-height:23px;\">No hay noticias resumidas disponibles.</td></tr>`;\n  }\n\n  return categoryOrder\n    .filter(category => grouped[category]?.length)\n    .map(category => {\n      const color = categoryColors[category];\n      const cards = grouped[category].map(newsCard).join('');\n      return `<tr><td style=\"padding:18px 24px 10px 24px;\">\n        <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\"><tr>\n          <td style=\"width:10px;background:${color};border-radius:8px;\"></td>\n          <td style=\"padding-left:12px;color:#F8FAFC;font-size:22px;line-height:28px;font-weight:900;\">${escapeHtml(category)}</td>\n          <td style=\"text-align:right;color:#94A3B8;font-size:13px;line-height:18px;\">${grouped[category].length} noticias</td>\n        </tr></table>\n      </td></tr>${cards}`;\n    }).join('');\n}\n\nconst weatherLabels = {\n  ubicacion: 'Ubicación', observacion: 'Observación', condicion: 'Condición', temperatura_C: 'Temperatura',\n  sensacion_C: 'Sensación', maxima_C: 'Máxima', minima_C: 'Mínima', media_C: 'Media', horas_sol: 'Horas de sol',\n  nieve_total_cm: 'Nieve total', indice_uv_dia: 'UV día', humedad_pct: 'Humedad', viento_kmh: 'Viento',\n  direccion_viento: 'Dirección', grados_viento: 'Grados viento', presion_mb: 'Presión', precipitacion_mm: 'Precipitación',\n  visibilidad_km: 'Visibilidad', indice_uv: 'Índice UV', nubosidad_pct: 'Nubosidad', prob_lluvia_pct: 'Prob. lluvia',\n  prob_nieve_pct: 'Prob. nieve', prob_tormenta_pct: 'Prob. tormenta', prob_niebla_pct: 'Prob. niebla',\n  prob_helada_pct: 'Prob. helada', prob_viento_pct: 'Prob. viento', prob_cielo_cubierto_pct: 'Prob. cielo cubierto',\n  prob_sol_pct: 'Prob. sol', amanecer: 'Amanecer', atardecer: 'Atardecer', salida_luna: 'Salida luna',\n  puesta_luna: 'Puesta luna', fase_lunar: 'Fase lunar', iluminacion_lunar_pct: 'Iluminación lunar',\n};\n\nfunction formatWeatherValue(key, value) {\n  if (value === null || value === undefined || value === '') return '';\n  const raw = String(value);\n  if (/_C$/.test(key) && !/°C|C$/i.test(raw)) return `${raw} °C`;\n  if (/_pct$/.test(key) && !/%$/.test(raw)) return `${raw}%`;\n  if (/_kmh$/.test(key) && !/km\\/h$/i.test(raw)) return `${raw} km/h`;\n  if (/_mm$/.test(key) && !/mm$/i.test(raw)) return `${raw} mm`;\n  if (/_km$/.test(key) && !/km$/i.test(raw)) return `${raw} km`;\n  if (/_mb$/.test(key) && !/mb$/i.test(raw)) return `${raw} mb`;\n  if (/_cm$/.test(key) && !/cm$/i.test(raw)) return `${raw} cm`;\n  return raw;\n}\n\nfunction displayValue(key, value) {\n  return escapeHtml(formatWeatherValue(key, value) || '--');\n}\n\nfunction weatherRows() {\n  return Object.keys(weatherLabels)\n    .map(key => ({ label: weatherLabels[key], value: formatWeatherValue(key, detallesTiempo[key]) }))\n    .filter(row => row.value)\n    .map(row => `<tr><td style=\"padding:8px 10px;color:#94A3B8;font-size:12px;line-height:16px;border-bottom:1px solid #111827;\">${escapeHtml(row.label)}</td><td style=\"padding:8px 10px;color:#F8FAFC;font-size:13px;line-height:18px;text-align:right;border-bottom:1px solid #111827;\">${escapeHtml(row.value)}</td></tr>`)\n    .join('');\n}\n\nfunction hourlyMetric(label, key, hour) {\n  return `<span style=\"display:inline-block;margin:0 10px 5px 0;color:#94A3B8;\">${label}: <strong style=\"color:#F8FAFC;font-weight:700;\">${displayValue(key, hour?.[key])}</strong></span>`;\n}\n\nfunction hourlyRows() {\n  const hours = Array.isArray(detallesTiempo.por_horas) ? detallesTiempo.por_horas : [];\n  if (!hours.length) {\n    return `<tr><td colspan=\"3\" style=\"padding:12px 8px;color:#CBD5E1;font-size:13px;line-height:20px;border-bottom:1px solid #111827;\">Sin detalle horario recibido. Vuelve a ejecutar el flujo para que la IA copie el bloque meteorológico completo.</td></tr>`;\n  }\n\n  return hours.map(hour => {\n    const metrics = [\n      hourlyMetric('Temp.', 'temperatura_C', hour),\n      hourlyMetric('Sens.', 'sensacion_C', hour),\n      hourlyMetric('Calor', 'indice_calor_C', hour),\n      hourlyMetric('Viento frío', 'enfriamiento_viento_C', hour),\n      hourlyMetric('Rocío', 'punto_rocio_C', hour),\n      hourlyMetric('Humedad', 'humedad_pct', hour),\n      hourlyMetric('Viento', 'viento_kmh', hour),\n      hourlyMetric('Ráfaga', 'rafaga_kmh', hour),\n      hourlyMetric('Dirección', 'direccion_viento', hour),\n      hourlyMetric('Grados', 'grados_viento', hour),\n      hourlyMetric('Presión', 'presion_mb', hour),\n      hourlyMetric('Precip.', 'precipitacion_mm', hour),\n      hourlyMetric('Visibilidad', 'visibilidad_km', hour),\n      hourlyMetric('UV', 'indice_uv', hour),\n      hourlyMetric('Nubes', 'nubosidad_pct', hour),\n      hourlyMetric('Lluvia', 'prob_lluvia_pct', hour),\n      hourlyMetric('Nieve', 'prob_nieve_pct', hour),\n      hourlyMetric('Tormenta', 'prob_tormenta_pct', hour),\n      hourlyMetric('Niebla', 'prob_niebla_pct', hour),\n      hourlyMetric('Helada', 'prob_helada_pct', hour),\n      hourlyMetric('Viento fuerte', 'prob_viento_pct', hour),\n      hourlyMetric('Cubierto', 'prob_cielo_cubierto_pct', hour),\n      hourlyMetric('Sol', 'prob_sol_pct', hour),\n    ].join('');\n\n    return `<tr>\n      <td style=\"padding:10px 8px;color:#F8FAFC;font-size:13px;line-height:18px;font-weight:800;border-bottom:1px solid #111827;white-space:nowrap;\">${escapeHtml(hour.hora || '--')}</td>\n      <td style=\"padding:10px 8px;color:#CBD5E1;font-size:13px;line-height:18px;border-bottom:1px solid #111827;\">${escapeHtml(hour.condicion || '--')}</td>\n      <td style=\"padding:10px 8px;color:#CBD5E1;font-size:12px;line-height:18px;border-bottom:1px solid #111827;\">${metrics}</td>\n    </tr>`;\n  }).join('');\n}\n\nconst weatherSummary = escapeHtml(tiempo.resumen || 'Sin resumen meteorológico disponible.');\nconst rows = weatherRows();\nconst hourly = hourlyRows();\nconst weatherHtml = `<tr><td style=\"padding:22px 24px 8px 24px;\">\n  <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"background:#050505;border:1px solid #164E63;border-radius:8px;\">\n    <tr><td style=\"padding:22px 22px 8px 22px;\">\n      <div style=\"color:#38BDF8;font-size:12px;line-height:16px;font-weight:800;text-transform:uppercase;letter-spacing:0;\">Tiempo en Cartagena</div>\n      <h2 style=\"margin:8px 0 8px 0;color:#F8FAFC;font-size:26px;line-height:32px;font-weight:900;\">Informe meteorológico</h2>\n      <p style=\"margin:0;color:#CBD5E1;font-size:16px;line-height:24px;\">${weatherSummary}</p>\n    </td></tr>\n    ${rows ? `<tr><td style=\"padding:10px 22px 14px 22px;\"><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"border-collapse:collapse;\">${rows}</table></td></tr>` : ''}\n    <tr><td style=\"padding:0 22px 22px 22px;\"><div style=\"color:#F8FAFC;font-size:15px;line-height:22px;font-weight:800;margin:0 0 8px 0;\">Detalle por horas</div><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"border-collapse:collapse;\"><tr><th align=\"left\" style=\"padding:8px;color:#94A3B8;font-size:11px;text-transform:uppercase;border-bottom:1px solid #1F2937;\">Hora</th><th align=\"left\" style=\"padding:8px;color:#94A3B8;font-size:11px;text-transform:uppercase;border-bottom:1px solid #1F2937;\">Cielo</th><th align=\"left\" style=\"padding:8px;color:#94A3B8;font-size:11px;text-transform:uppercase;border-bottom:1px solid #1F2937;\">Datos completos</th></tr>${hourly}</table></td></tr>\n  </table>\n</td></tr>`;\n\nconst html = `<!DOCTYPE html><html lang=\"es\"><head><meta charset=\"utf-8\"><meta name=\"color-scheme\" content=\"dark\"><meta name=\"supported-color-schemes\" content=\"dark\"><title>The Daily Tech</title></head><body style=\"margin:0;padding:0;background:#000000;font-family:Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#F8FAFC;\">\n  <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"background:#000000;margin:0;padding:0;\">\n    <tr><td align=\"center\" style=\"padding:24px 10px;\">\n      <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"width:100%;max-width:760px;background:#000000;border:1px solid #111827;border-radius:8px;overflow:hidden;\">\n        <tr><td style=\"padding:36px 30px 22px 30px;border-bottom:1px solid #111827;\">\n          <div style=\"color:#38BDF8;font-size:13px;line-height:18px;font-weight:800;text-transform:uppercase;letter-spacing:0;\">${escapeHtml(fechaHoy)}</div>\n          <h1 style=\"margin:8px 0 0 0;color:#FFFFFF;font-size:44px;line-height:50px;font-weight:900;letter-spacing:0;\">The Daily Tech</h1>\n        </td></tr>\n        <tr><td style=\"padding:24px 24px 12px 24px;\">\n          <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"background:#050505;border:1px solid #1F2937;border-radius:8px;\">\n            <tr><td style=\"padding:22px 24px;\">\n              <div style=\"color:#A78BFA;font-size:12px;line-height:16px;font-weight:800;text-transform:uppercase;letter-spacing:0;\">Apertura del día</div>\n              <p style=\"margin:8px 0 0 0;color:#F8FAFC;font-size:18px;line-height:28px;font-weight:500;\">${resumen}</p>\n            </td></tr>\n          </table>\n        </td></tr>\n        <tr><td style=\"padding:18px 24px 10px 24px;\">\n          <table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\"><tr>\n            <td style=\"color:#FFFFFF;font-size:28px;line-height:34px;font-weight:900;\">Noticias del día</td>\n            <td style=\"text-align:right;color:#94A3B8;font-size:14px;line-height:20px;\">${noticias.length} artículos</td>\n          </tr></table>\n        </td></tr>\n        ${newsSections()}\n        ${weatherHtml}\n        <tr><td style=\"padding:22px 24px 28px 24px;border-top:1px solid #111827;text-align:center;color:#64748B;font-size:12px;line-height:18px;\">The Daily Tech · ${escapeHtml(fechaHoy)}</td></tr>\n      </table>\n    </td></tr>\n  </table>\n</body></html>`;\n\nconst subject = `The Daily Tech - ${fechaHoy}`;\nconst plainText = removeEmoji(`The Daily Tech\\n${fechaHoy}\\n\\n${parsed.resumen_general || ''}\\n\\nNoticias: ${noticias.length}\\n${tiempo.resumen || ''}`);\n\nreturn [{ json: { html, subject, plainText } }];"
+      },
+      "id": "7ad3c68c-df0d-4d02-ba02-a3b0211011e2",
+      "name": "Formatear email HTML",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        32,
+        336
+      ],
+      "notesInFlow": true,
+      "notes": "Paso 5b gmail. Convierte el json de Gemini en un email html moderno oled, agrupado por categorías, con asunto The Daily Tech, informe meteorológico completo y footer sin menciones a herramientas internas."
+    },
+    {
+      "parameters": {
+        "sendTo": "tu_correo@gmail.com",
+        "subject": "={{ $json.subject }}",
+        "message": "={{ $json.html }}",
+        "options": {}
+      },
+      "id": "e9891315-3165-4535-80b5-44c1b0ef11ad",
+      "name": "Enviar digest Gmail",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        224,
+        336
+      ],
+      "notesInFlow": true,
+      "webhookId": "53bf19d5-3a2d-4784-aa65-764ed08da26b",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "kVU3M56D0STkGE3u",
+          "name": "Gmail account"
+        }
+      },
+      "notes": "Paso 5b gmail envío. Envía el boletín html final por Gmail al destinatario configurado."
+    },
+    {
+      "parameters": {},
+      "id": "fd297bdf-8b91-49c3-993d-9dca4bfd83e7",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        -1024,
+        704
+      ],
+      "notesInFlow": true,
+      "notes": "Rama de errores. Se activa cuando falla una ejecución automática y permite enviar aviso por Gmail."
+    },
+    {
+      "parameters": {
+        "jsCode": "const execution = $input.first().json;\nconst fecha = new Date().toLocaleString('es-ES');\nconst error = execution.execution?.error ?? execution.error ?? execution;\n\nfunction escapeHtml(value = '') {\n  return String(value).replace(/[&<>\"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;' }[char]));\n}\n\nconst detail = escapeHtml(JSON.stringify(error, null, 2));\n\nreturn [{\n  json: {\n    subject: `Error en The Daily Tech - ${fecha}`,\n    body: `<!DOCTYPE html><html lang=\"es\"><head><meta charset=\"utf-8\"><title>Error en The Daily Tech</title></head><body style=\"margin:0;padding:24px;background:#000;color:#F8FAFC;font-family:Segoe UI,Roboto,Helvetica,Arial,sans-serif;\"><div style=\"max-width:720px;margin:0 auto;background:#050505;border:1px solid #7F1D1D;border-radius:8px;padding:24px;\"><h1 style=\"margin:0 0 12px 0;color:#FCA5A5;font-size:28px;line-height:34px;\">Error en The Daily Tech</h1><p style=\"margin:0 0 16px 0;color:#CBD5E1;\">Fecha: ${escapeHtml(fecha)}</p><pre style=\"white-space:pre-wrap;background:#111827;color:#F8FAFC;border-radius:8px;padding:16px;font-size:13px;line-height:19px;\">${detail}</pre><p style=\"margin:16px 0 0 0;color:#94A3B8;\">Revisa la ejecución fallida en n8n y vuelve a lanzar el flujo cuando esté corregido.</p></div></body></html>`,\n  },\n}];"
+      },
+      "id": "91f8c78a-abc2-4568-af74-a3a1a7458527",
+      "name": "Formatear error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -752,
+        704
+      ],
+      "notesInFlow": true,
+      "notes": "Rama de errores. Prepara el aviso html con el detalle de la ejecución fallida."
+    },
+    {
+      "parameters": {
+        "sendTo": "tu_correo@gmail.com",
+        "subject": "={{ $json.subject }}",
+        "message": "={{ $json.body }}",
+        "options": {}
+      },
+      "id": "d720e178-81a3-4cc2-a7e0-180e8dfc12c4",
+      "name": "Enviar alerta error",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        -512,
+        704
+      ],
+      "webhookId": "e8f7e0a6-d644-4206-9516-17b4b5ea1b4e",
+      "notesInFlow": true,
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "kVU3M56D0STkGE3u",
+          "name": "Gmail account"
+        }
+      },
+      "notes": "Rama de errores. Envía por Gmail el aviso preparado por el nodo anterior."
+    },
+    {
+      "parameters": {
+        "content": "Entrada del flujo\n\n- Test manual sirve para probar el workflow cuando se está editando.\n- Cada día 9 am es el disparador real de producción.\n- Para que el horario funcione hay que guardar, publicar y activar el workflow.",
+        "width": 304,
+        "color": 4
+      },
+      "id": "972f9ecf-f898-4438-b0da-1a33210a3b5f",
+      "name": "Disparadores y pruebas",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1392,
+        224
+      ],
+      "notesInFlow": true,
+      "notes": "Entrada del flujo\n\n- Test manual sirve para probar el workflow cuando se está editando.\n- Cada día 9 am es el disparador real de producción.\n- Para que el horario funcione hay que guardar, publicar y activar el workflow."
+    },
+    {
+      "parameters": {
+        "content": "Recogida de datos\n\nEste nodo consulta fuentes reales: rss de medios tech y gaming, Reddit, GitHub Trending y wttr.in para Cartagena.\n\nLos errores parciales se guardan en errors para no romper el boletín si una fuente concreta falla.",
+        "height": 172,
+        "width": 304,
+        "color": 3
+      },
+      "id": "5fc12184-155b-46cd-8824-bb4d39cda7ae",
+      "name": "Fuentes externas",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -832,
+        32
+      ],
+      "notesInFlow": true,
+      "notes": "Recogida de datos\n\nEste nodo consulta fuentes reales: rss de medios tech y gaming, Reddit, GitHub Trending y wttr.in para Cartagena.\n\nLos errores parciales se guardan en errors para no romper el boletín si una fuente concreta falla."
+    },
+    {
+      "parameters": {
+        "content": "Preparación para Gemini\n\nSe filtran los datos, se crea un prompt editorial y se exige json válido.\n\nGemini resume, clasifica por categorías y copia el bloque meteorológico completo para que las salidas puedan mostrarlo bien.",
+        "height": 156,
+        "width": 400,
+        "color": 6
+      },
+      "id": "6a6d6f2a-e985-45d6-9c9c-34763c3ae047",
+      "name": "Prompt e IA",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -496,
+        48
+      ],
+      "notesInFlow": true,
+      "notes": "Preparación para Gemini\n\nSe filtran los datos, se crea un prompt editorial y se exige json válido.\n\nGemini resume, clasifica por categorías y copia el bloque meteorológico completo para que las salidas puedan mostrarlo bien."
+    },
+    {
+      "parameters": {
+        "content": "Salida útil gmail\n\nEl nodo html transforma el json de Gemini en un correo moderno, oscuro y legible.\n\nEl asunto y el título son The Daily Tech. El footer no menciona herramientas internas.",
+        "height": 80,
+        "width": 390,
+        "color": 5
+      },
+      "id": "2224d5b4-5cb8-4f65-a760-24c5452ba88c",
+      "name": "Email final",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        496
+      ],
+      "notesInFlow": true,
+      "notes": "Salida útil gmail\n\nEl nodo html transforma el json de Gemini en un correo moderno, oscuro y legible.\n\nEl asunto y el título son The Daily Tech. El footer no menciona herramientas internas."
+    },
+    {
+      "parameters": {
+        "content": "Configuración previa\n\n- Google Gemini: api key de Google ai studio en la credencial del modelo.\n- Gmail: oauth2 del correo que enviará el boletín.\n- Destinatario Gmail: revisar el campo sendTo en los nodos de Gmail.\n- Discord: pegar el webhook del canal en el nodo Enviar digest Discord.",
+        "height": 132,
+        "width": 520,
+        "color": 7
+      },
+      "id": "c51f7491-a7cb-4f46-9925-dd3104e0d57a",
+      "name": "Credenciales necesarias",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -880,
+        400
+      ],
+      "notesInFlow": true,
+      "notes": "Configuración previa\n\n- Google Gemini: api key de Google ai studio en la credencial del modelo.\n- Gmail: oauth2 del correo que enviará el boletín.\n- Destinatario Gmail: revisar el campo sendTo en los nodos de Gmail.\n- Discord: pegar el webhook del canal en el nodo Enviar digest Discord."
+    },
+    {
+      "parameters": {
+        "content": "Rama de errores\n\nError Trigger no se lanza con ejecuciones manuales normales.\n\nSe usa cuando falla una ejecución automática. Si no salta, revisar el workflow de errores configurado en n8n.",
+        "height": 156,
+        "width": 320,
+        "color": 2
+      },
+      "id": "9e78c2cc-a927-4b53-b148-871a609ded05",
+      "name": "Gestión de errores",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1408,
+        688
+      ],
+      "notesInFlow": true,
+      "notes": "Rama de errores\n\nError Trigger no se lanza con ejecuciones manuales normales.\n\nSe usa cuando falla una ejecución automática. Si no salta, revisar el workflow de errores configurado en n8n."
+    },
+    {
+      "parameters": {
+        "jsCode": "const input = $input.first().json;\nconst llmText = input.text || input.response || input.output || '';\n\nconst límiteEmbedsPorMensaje = 10;\nconst límiteCaracteresPorMensaje = 5800;\n\nfunction quitarEmojis(value = '') {\n  return String(value ?? '').replace(/[\\u{1F300}-\\u{1FAFF}\\u{2600}-\\u{27BF}\\u{FE0F}\\u{200D}]/gu, '').trim();\n}\n\nfunction textoEnUnaLínea(value = '') {\n  return quitarEmojis(value).replace(/\\s+/g, ' ').trim();\n}\n\nfunction limitarTexto(value = '', máximo = 900) {\n  const texto = quitarEmojis(value)\n    .replace(/\\r/g, '')\n    .replace(/[ \\t]+/g, ' ')\n    .replace(/\\n{3,}/g, '\\n\\n')\n    .trim();\n\n  return texto.length > máximo ? texto.slice(0, máximo - 3).trimEnd() + '...' : texto;\n}\n\nfunction limpiarTítulo(value = '', reserva = 'Sin título') {\n  const título = textoEnUnaLínea(value || reserva);\n  return título.length > 256 ? título.slice(0, 253).trimEnd() + '...' : título;\n}\n\nfunction extraerJsonDeIa(texto) {\n  const valla = String.fromCharCode(96).repeat(3);\n  const limpio = String(texto)\n    .trim()\n    .replace(new RegExp('^' + valla + '(?:json)?\\\\s*', 'i'), '')\n    .replace(new RegExp(valla + '$', 'i'), '')\n    .trim();\n\n  try {\n    return JSON.parse(limpio);\n  } catch (error) {\n    const coincidencia = limpio.match(/\\{[\\s\\S]*\\}/);\n    if (!coincidencia) throw error;\n    return JSON.parse(coincidencia[0]);\n  }\n}\n\nlet parsed;\ntry {\n  parsed = extraerJsonDeIa(llmText);\n} catch {\n  parsed = {\n    resumen_general: 'No se pudo procesar correctamente la respuesta de la ia. Revisa la ejecución para validar el json devuelto.',\n    noticias: [],\n    tiempo: { resumen: '' },\n  };\n}\n\nconst noticias = Array.isArray(parsed.noticias) ? parsed.noticias : [];\nconst tiempo = parsed.tiempo ?? {};\nconst detalles = tiempo.detalles ?? {};\nconst fechaHoy = new Date().toLocaleDateString('es-ES', {\n  weekday: 'long', year: 'numeric', month: 'long', day: 'numeric',\n});\n\nconst ordenCategorías = ['IA', 'Seguridad', 'Hardware', 'Juegos', 'Software', 'Startups', 'Ciencia', 'Tiempo', 'Otros'];\nconst coloresCategoría = {\n  IA: 0xA78BFA,\n  Seguridad: 0xFB7185,\n  Hardware: 0xFBBF24,\n  Juegos: 0x34D399,\n  Software: 0x60A5FA,\n  Startups: 0xF472B6,\n  Ciencia: 0x22D3EE,\n  Tiempo: 0x38BDF8,\n  Otros: 0xA3A3A3,\n};\n\nconst etiquetasTiempo = {\n  ubicacion: 'Ubicación', observacion: 'Observación', condicion: 'Condición', temperatura_C: 'Temperatura',\n  sensacion_C: 'Sensación', maxima_C: 'Máxima', minima_C: 'Mínima', media_C: 'Media', horas_sol: 'Horas de sol',\n  nieve_total_cm: 'Nieve total', indice_uv_dia: 'UV día', humedad_pct: 'Humedad', viento_kmh: 'Viento',\n  direccion_viento: 'Dirección', grados_viento: 'Grados viento', presion_mb: 'Presión', precipitacion_mm: 'Precipitación',\n  visibilidad_km: 'Visibilidad', indice_uv: 'Índice UV', nubosidad_pct: 'Nubosidad', prob_lluvia_pct: 'Prob. lluvia',\n  prob_nieve_pct: 'Prob. nieve', prob_tormenta_pct: 'Prob. tormenta', prob_niebla_pct: 'Prob. niebla',\n  prob_helada_pct: 'Prob. helada', prob_viento_pct: 'Prob. viento', prob_cielo_cubierto_pct: 'Prob. cielo cubierto',\n  prob_sol_pct: 'Prob. sol', amanecer: 'Amanecer', atardecer: 'Atardecer', salida_luna: 'Salida luna',\n  puesta_luna: 'Puesta luna', fase_lunar: 'Fase lunar', iluminacion_lunar_pct: 'Iluminación lunar',\n};\n\nconst etiquetasHoras = {\n  hora: 'Hora', condicion: 'Cielo', temperatura_C: 'Temperatura', sensacion_C: 'Sensación', indice_calor_C: 'Índice de calor',\n  enfriamiento_viento_C: 'Viento frío', punto_rocio_C: 'Punto de rocío', humedad_pct: 'Humedad', viento_kmh: 'Viento',\n  rafaga_kmh: 'Ráfaga', direccion_viento: 'Dirección', grados_viento: 'Grados viento', presion_mb: 'Presión',\n  precipitacion_mm: 'Precipitación', visibilidad_km: 'Visibilidad', indice_uv: 'Índice UV', nubosidad_pct: 'Nubosidad',\n  prob_lluvia_pct: 'Prob. lluvia', prob_nieve_pct: 'Prob. nieve', prob_tormenta_pct: 'Prob. tormenta',\n  prob_niebla_pct: 'Prob. niebla', prob_helada_pct: 'Prob. helada', prob_viento_pct: 'Prob. viento',\n  prob_cielo_cubierto_pct: 'Prob. cielo cubierto', prob_sol_pct: 'Prob. sol',\n};\n\nfunction categoríaDe(item) {\n  return ordenCategorías.includes(item?.categoria) ? item.categoria : 'Otros';\n}\n\nfunction enlaceVálido(value = '') {\n  const url = textoEnUnaLínea(value);\n  return /^https?:\\/\\//i.test(url) ? url : '';\n}\n\nfunction formatearValor(clave, value) {\n  if (value === null || value === undefined || value === '') return '';\n  const texto = textoEnUnaLínea(value);\n  if (/_C$/.test(clave) && !/°C| C$/i.test(texto)) return texto + ' °C';\n  if (/_pct$/.test(clave) && !/%$/.test(texto)) return texto + '%';\n  if (/_kmh$/.test(clave) && !/km\\/h$/i.test(texto)) return texto + ' km/h';\n  if (/_mm$/.test(clave) && !/mm$/i.test(texto)) return texto + ' mm';\n  if (/_km$/.test(clave) && !/km$/i.test(texto)) return texto + ' km';\n  if (/_mb$/.test(clave) && !/mb$/i.test(texto)) return texto + ' mb';\n  if (/_cm$/.test(clave) && !/cm$/i.test(texto)) return texto + ' cm';\n  return texto;\n}\n\nfunction líneasDeObjeto(objeto, etiquetas) {\n  return Object.entries(etiquetas)\n    .map(([clave, etiqueta]) => {\n      const valor = formatearValor(clave, objeto?.[clave]);\n      return valor ? etiqueta + ': ' + valor : '';\n    })\n    .filter(Boolean);\n}\n\nfunction partirLíneas(líneas, máximo = 3600) {\n  const partes = [];\n  let parte = '';\n\n  for (const línea of líneas) {\n    const siguiente = parte ? parte + '\\n' + línea : línea;\n    if (siguiente.length > máximo && parte) {\n      partes.push(parte);\n      parte = línea;\n    } else {\n      parte = siguiente;\n    }\n  }\n\n  if (parte) partes.push(parte);\n  return partes;\n}\n\nfunction tamañoEmbed(embed) {\n  return [embed.title, embed.description, embed.footer?.text].filter(Boolean).join('').length;\n}\n\nconst lotes = [];\nlet embedsActuales = [];\nlet tamañoActual = 0;\n\nfunction cerrarLote() {\n  if (!embedsActuales.length) return;\n  lotes.push({\n    content: '',\n    embedsJson: JSON.stringify(embedsActuales),\n  });\n  embedsActuales = [];\n  tamañoActual = 0;\n}\n\nfunction añadirEmbed(embed) {\n  const tamaño = tamañoEmbed(embed);\n  const superaCantidad = embedsActuales.length >= límiteEmbedsPorMensaje;\n  const superaTamaño = tamañoActual + tamaño > límiteCaracteresPorMensaje;\n\n  if (embedsActuales.length && (superaCantidad || superaTamaño)) {\n    cerrarLote();\n  }\n\n  embedsActuales.push(embed);\n  tamañoActual += tamaño;\n}\n\nañadirEmbed({\n  title: limpiarTítulo('The Daily Tech - ' + fechaHoy, 'The Daily Tech'),\n  description: limitarTexto(parsed.resumen_general || 'Sin resumen disponible.', 1100),\n  color: coloresCategoría.Tiempo,\n  footer: { text: noticias.length + ' artículos · The Daily Tech' },\n});\n\nconst noticiasPorCategoría = noticias.reduce((acc, item) => {\n  const categoría = categoríaDe(item);\n  acc[categoría] = acc[categoría] || [];\n  acc[categoría].push(item);\n  return acc;\n}, {});\n\nfor (const categoría of ordenCategorías) {\n  const grupo = noticiasPorCategoría[categoría] || [];\n  if (!grupo.length) continue;\n\n  añadirEmbed({\n    title: categoría,\n    description: grupo.length === 1 ? '1 noticia' : grupo.length + ' noticias',\n    color: coloresCategoría[categoría],\n    footer: { text: 'Categoría · The Daily Tech' },\n  });\n\n  for (const item of grupo) {\n    const fuente = limpiarTítulo(item.fuente || 'Fuente no indicada', 'Fuente no indicada');\n    const url = enlaceVálido(item.enlace || '');\n    const embed = {\n      title: limpiarTítulo(item.titulo || 'Sin título', 'Sin título'),\n      description: limitarTexto(item.resumen || 'Sin resumen disponible.', 720),\n      color: coloresCategoría[categoría],\n      footer: { text: fuente + ' · ' + categoría },\n    };\n\n    if (url) embed.url = url;\n    añadirEmbed(embed);\n  }\n}\n\nconst líneasResumenTiempo = [tiempo.resumen ? limitarTexto(tiempo.resumen, 1000) : ''].filter(Boolean);\nconst líneasDetalleTiempo = líneasDeObjeto(detalles, etiquetasTiempo);\nconst descripciónTiempo = [...líneasResumenTiempo, ...líneasDetalleTiempo].join('\\n');\n\nif (textoEnUnaLínea(descripciónTiempo)) {\n  const partesTiempo = partirLíneas(descripciónTiempo.split('\\n'), 3600);\n  for (let index = 0; index < partesTiempo.length; index++) {\n    añadirEmbed({\n      title: index === 0 ? 'Tiempo en Cartagena' : 'Tiempo en Cartagena, continuación',\n      description: partesTiempo[index],\n      color: coloresCategoría.Tiempo,\n      footer: { text: 'wttr.in · Tiempo' },\n    });\n  }\n}\n\nconst horas = Array.isArray(detalles.por_horas) ? detalles.por_horas : [];\nif (horas.length) {\n  const líneasHoras = horas.map((hora) => líneasDeObjeto(hora, etiquetasHoras).join(' · ')).filter(Boolean);\n  const partesHoras = partirLíneas(líneasHoras, 3600);\n\n  for (let index = 0; index < partesHoras.length; index++) {\n    añadirEmbed({\n      title: index === 0 ? 'Detalle meteorológico por horas' : 'Detalle meteorológico por horas, continuación',\n      description: partesHoras[index],\n      color: coloresCategoría.Tiempo,\n      footer: { text: 'wttr.in · Tiempo' },\n    });\n  }\n}\n\ncerrarLote();\n\nreturn lotes.map(lote => ({ json: lote }));"
+      },
+      "id": "4601d82e-101c-4612-add1-c37aa61bad64",
+      "name": "Formatear mensajes Discord",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        32,
+        112
+      ],
+      "notesInFlow": true,
+      "notes": "Paso 5a discord. Parsea el json de Gemini, agrupa noticias por categoría y genera lotes de embeds para el nodo oficial de Discord. Incluye resumen, todas las noticias y el informe meteorológico completo sin emojis."
+    },
+    {
+      "parameters": {
+        "webhookUri": "URL_DE_TU_WEBHOOK_EN_DISCORD",
+        "text": "={{ $json.content }}",
+        "options": {
+          "embeds": "={{ $json.embedsJson }}",
+          "username": "The Daily Tech"
+        }
+      },
+      "id": "f8082113-584e-4000-889e-89bfc3e7d191",
+      "name": "Enviar digest Discord",
+      "type": "n8n-nodes-base.discord",
+      "typeVersion": 1,
+      "position": [
+        224,
+        112
+      ],
+      "notesInFlow": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "notes": "Paso 5a discord envío. Envía cada lote con el nodo oficial de Discord usando el webhook configurado. El propio nodo espera si Discord aplica límite de peticiones."
+    },
+    {
+      "parameters": {
+        "content": "Salida útil Discord\n\nEl nodo de Discord envía embeds al webhook: portada del día, una tarjeta por noticia y el tiempo.",
+        "height": 88,
+        "width": 392,
+        "color": 5
+      },
+      "id": "2fd7819f-06e8-45e4-903d-f9740c92c9c1",
+      "name": "Discord final",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "notesInFlow": true,
+      "notes": "Salida útil Discord\n\nEl nodo oficial de Discord envía embeds al webhook: portada del día, una tarjeta por noticia y footer fuente · categoría.\n\nNo usa emojis ni mensajes largos de texto plano."
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Test manual": {
+      "main": [
+        [
+          {
+            "node": "Recopilar fuentes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cada día 9 AM": {
+      "main": [
+        [
+          {
+            "node": "Recopilar fuentes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Recopilar fuentes": {
+      "main": [
+        [
+          {
+            "node": "Validar y preparar prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validar y preparar prompt": {
+      "main": [
+        [
+          {
+            "node": "Gemini resumir",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini resumir": {
+      "main": [
+        [
+          {
+            "node": "Formatear mensajes Discord",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Formatear email HTML",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Modelo Gemini": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Gemini resumir",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Formatear email HTML": {
+      "main": [
+        [
+          {
+            "node": "Enviar digest Gmail",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Formatear error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Formatear error": {
+      "main": [
+        [
+          {
+            "node": "Enviar alerta error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Formatear mensajes Discord": {
+      "main": [
+        [
+          {
+            "node": "Enviar digest Discord",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "c34e02a1-c8ad-4abf-909c-7cc95c801dfc",
+  "meta": {
+    "instanceId": "35f24870d6261957ff3b1243f280f56f7f7f67a1f7ab0fa4fd562b514adef839"
+  },
+  "id": "p06JKXqLMYc13LxP",
+  "tags": []
+}
